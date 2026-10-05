@@ -26,9 +26,10 @@ pytestmark = pytest.mark.api
 def _test_settings() -> Settings:
     return Settings(
         bearer_token=TOKEN,
-        allowed_backends="ollama",
+        allowed_backends="ollama,mlx",
         allowed_models=MODEL,
         ollama_base_url=HttpUrl("http://127.0.0.1:11434/v1"),
+        mlx_base_url=HttpUrl("http://127.0.0.1:8080/v1"),
         upstream_timeout_seconds=1,
     )
 
@@ -144,7 +145,15 @@ def test_allowed_request_is_forwarded_without_client_auth_or_backend() -> None:
         captured["authorization"] = request.headers.get("authorization")
         captured["request_id"] = request.headers.get("x-request-id")
         captured["json"] = json.loads(request.content)
-        return httpx.Response(200, json={"id": "local", "choices": []})
+        return httpx.Response(
+            200,
+            json={
+                "model": MODEL,
+                "message": {"role": "assistant", "content": "gateway-ok"},
+                "done": True,
+                "done_reason": "stop",
+            },
+        )
 
     app = create_app(_test_settings(), httpx.MockTransport(upstream))
     with TestClient(app) as client:
@@ -160,12 +169,14 @@ def test_allowed_request_is_forwarded_without_client_auth_or_backend() -> None:
     assert response.status_code == 200
     assert response.headers["x-request-id"] == "test-request-1"
     assert captured == {
-        "url": "http://127.0.0.1:11434/v1/chat/completions",
+        "url": "http://127.0.0.1:11434/api/chat",
         "authorization": None,
         "request_id": "test-request-1",
         "json": {
             "model": MODEL,
             "messages": [{"role": "user", "content": "secret prompt"}],
+            "stream": False,
+            "think": False,
         },
     }
 
@@ -209,6 +220,12 @@ def test_mlx_request_is_routed_to_the_mlx_loopback_upstream() -> None:
 
 
 def test_streaming_request_is_forwarded_and_upstream_is_closed() -> None:
+    """The OpenAI-compatible SSE path is now the MLX path.
+
+    Ollama streaming goes through ``/api/chat`` and is covered by
+    ``tests/e2e/test_ollama_native.py``.
+    """
+
     captured: dict[str, object] = {}
 
     class SyntheticStream(httpx.AsyncByteStream):
@@ -236,7 +253,7 @@ def test_streaming_request_is_forwarded_and_upstream_is_closed() -> None:
             "/v1/chat/completions",
             headers={**auth(), "X-Request-ID": "stream-request-1"},
             json={
-                "backend": "ollama",
+                "backend": "mlx",
                 "model": MODEL,
                 "messages": [{"role": "user", "content": "synthetic prompt"}],
                 "stream": True,
@@ -287,7 +304,7 @@ def test_streaming_request_rejects_a_non_sse_upstream_response() -> None:
         response = client.post(
             "/v1/chat/completions",
             headers=auth(),
-            json={"model": MODEL, "messages": [], "stream": True},
+            json={"backend": "mlx", "model": MODEL, "messages": [], "stream": True},
         )
 
     assert response.status_code == 502
@@ -321,7 +338,7 @@ def test_stream_interruption_keeps_delivered_data_and_redacts_the_failure(caplog
         response = client.post(
             "/v1/chat/completions",
             headers=auth(),
-            json={"model": MODEL, "messages": [], "stream": True},
+            json={"backend": "mlx", "model": MODEL, "messages": [], "stream": True},
         )
 
     assert response.status_code == 200
@@ -358,7 +375,7 @@ def test_invalid_stream_event_ends_with_a_safe_sse_error_and_closes_upstream(cap
         response = client.post(
             "/v1/chat/completions",
             headers=auth(),
-            json={"model": MODEL, "messages": [], "stream": True},
+            json={"backend": "mlx", "model": MODEL, "messages": [], "stream": True},
         )
 
     assert response.status_code == 200

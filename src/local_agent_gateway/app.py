@@ -22,6 +22,50 @@ MAX_PENDING_SSE_EVENT_BYTES = 65_536
 DEMO_HTML = Path(__file__).with_name("static").joinpath("index.html").read_text(encoding="utf-8")
 
 
+def _normalize_ollama_messages(messages: Any) -> list[dict[str, Any]]:
+    """Convert OpenAI multipart message content to Ollama text content."""
+    if not isinstance(messages, list):
+        return messages
+
+    result: list[dict[str, Any]] = []
+
+    for original in messages:
+        if not isinstance(original, dict):
+            continue
+
+        message = dict(original)
+        content = message.get("content")
+
+        if isinstance(content, list):
+            parts: list[str] = []
+
+            for part in content:
+                if isinstance(part, str):
+                    parts.append(part)
+                    continue
+
+                if not isinstance(part, dict):
+                    continue
+
+                part_type = part.get("type")
+
+                if part_type in (None, "text", "input_text", "output_text"):
+                    text = part.get("text")
+                    if isinstance(text, str):
+                        parts.append(text)
+
+            message["content"] = "\n".join(parts)
+
+        elif content is None:
+            message["content"] = ""
+
+        elif not isinstance(content, str):
+            message["content"] = str(content)
+
+        result.append(message)
+
+    return result
+
 def _safe_request_id(value: str | None) -> str:
     if value and len(value) <= 128 and all(character.isalnum() or character in "-_." for character in value):
         return value
@@ -176,28 +220,192 @@ def create_app(
             return _error(400, "model not allowed", request_id)
         if not isinstance(payload.get("messages"), list):
             return _error(400, "invalid request", request_id)
-        upstream_url = f"{_backend_base_url(configured, backend)}/chat/completions"
+        openai_upstream_url = f"{_backend_base_url(configured, backend)}/chat/completions"
+
+        # Keep the existing OpenAI-compatible streaming path for now.
+        # For non-stream Ollama requests below, use Ollama's native /api/chat
+        # so thinking can be disabled explicitly.
         if payload.get("stream") is True:
+            if backend == "ollama":
+                ollama_root = str(configured.ollama_base_url).rstrip("/").removesuffix("/v1")
+
+                upstream_url = f"{ollama_root}/api/chat"
+
+                native_payload: dict[str, Any] = {
+                    "model": model,
+                    "messages": _normalize_ollama_messages(payload["messages"]),
+                    "stream": True,
+                    "think": False,
+                }
+
+                options: dict[str, Any] = {}
+
+                for source_key, option_key in (
+                    ("temperature", "temperature"),
+                    ("top_p", "top_p"),
+                    ("seed", "seed"),
+                    ("max_tokens", "num_predict"),
+                ):
+                    value = payload.get(source_key)
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        options[option_key] = value
+
+                stop = payload.get("stop")
+                if isinstance(stop, str):
+                    options["stop"] = [stop]
+                elif isinstance(stop, list) and all(isinstance(x, str) for x in stop):
+                    options["stop"] = stop
+
+                if options:
+                    native_payload["options"] = options
+
+                upstream_request = request.app.state.http.build_request(
+                    "POST",
+                    upstream_url,
+                    json=native_payload,
+                    headers={REQUEST_ID_HEADER: request_id},
+                )
+
+                try:
+                    upstream = await request.app.state.http.send(
+                        upstream_request,
+                        stream=True,
+                    )
+                except (httpx.TimeoutException, httpx.NetworkError):
+                    logger.warning(
+                        "upstream_unavailable request_id=%s backend=%s",
+                        request_id,
+                        backend,
+                    )
+                    return _error(502, "upstream unavailable", request_id)
+
+                if upstream.status_code >= 400:
+                    body = await upstream.aread()
+                    await upstream.aclose()
+
+                    logger.warning(
+                        "upstream_error request_id=%s backend=%s status=%s body=%s",
+                        request_id,
+                        backend,
+                        upstream.status_code,
+                        body[:500].decode("utf-8", errors="replace"),
+                    )
+
+                    return _error(502, "upstream error", request_id)
+
+                completion_id = f"chatcmpl-{uuid.uuid4().hex}"
+                created = int(time.time())
+
+                async def ollama_to_openai_stream() -> AsyncIterator[bytes]:
+                    sent_role = False
+
+                    try:
+                        async for line in upstream.aiter_lines():
+                            if not line:
+                                continue
+
+                            try:
+                                native = json.loads(line)
+                            except ValueError:
+                                logger.warning(
+                                    "invalid_ollama_stream_chunk request_id=%s chunk=%s",
+                                    request_id,
+                                    line[:500],
+                                )
+                                continue
+
+                            message = native.get("message")
+                            if not isinstance(message, dict):
+                                message = {}
+
+                            delta: dict[str, Any] = {}
+
+                            if not sent_role:
+                                delta["role"] = "assistant"
+                                sent_role = True
+
+                            content = message.get("content")
+                            if isinstance(content, str) and content:
+                                delta["content"] = content
+
+                            if delta:
+                                chunk = {
+                                    "id": completion_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": native.get("model", model),
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": delta,
+                                        "finish_reason": None,
+                                    }],
+                                }
+
+                                yield (
+                                    "data: "
+                                    + json.dumps(chunk, ensure_ascii=False)
+                                    + "\n\n"
+                                ).encode("utf-8")
+
+                            if native.get("done") is True:
+                                finish = {
+                                    "id": completion_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": native.get("model", model),
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {},
+                                        "finish_reason": native.get("done_reason") or "stop",
+                                    }],
+                                }
+
+                                yield (
+                                    "data: "
+                                    + json.dumps(finish, ensure_ascii=False)
+                                    + "\n\n"
+                                ).encode("utf-8")
+
+                                yield b"data: [DONE]\n\n"
+                                break
+
+                    finally:
+                        await upstream.aclose()
+
+                return StreamingResponse(
+                    ollama_to_openai_stream(),
+                    media_type="text/event-stream",
+                    headers={
+                        REQUEST_ID_HEADER: request_id,
+                        "Cache-Control": "no-cache",
+                    },
+                )
+
+            # MLX streaming остаётся прежним.
+            upstream_url = openai_upstream_url
+
             upstream_request = request.app.state.http.build_request(
                 "POST",
                 upstream_url,
                 json=payload,
                 headers={REQUEST_ID_HEADER: request_id},
             )
+
             try:
-                upstream = await request.app.state.http.send(upstream_request, stream=True)
+                upstream = await request.app.state.http.send(
+                    upstream_request,
+                    stream=True,
+                )
             except (httpx.TimeoutException, httpx.NetworkError):
-                logger.warning("upstream_unavailable request_id=%s backend=%s", request_id, backend)
+                logger.warning(
+                    "upstream_unavailable request_id=%s backend=%s",
+                    request_id,
+                    backend,
+                )
                 return _error(502, "upstream unavailable", request_id)
 
             if upstream.status_code >= 400:
                 await upstream.aclose()
-                logger.warning(
-                    "upstream_error request_id=%s backend=%s status=%s",
-                    request_id,
-                    backend,
-                    upstream.status_code,
-                )
                 return _error(502, "upstream error", request_id)
 
             upstream_media_type = upstream.headers.get("content-type", "").split(";", 1)[0].strip().lower()
@@ -241,6 +449,96 @@ def create_app(
                 headers={REQUEST_ID_HEADER: request_id},
             )
 
+        if backend == "ollama":
+            ollama_root = str(configured.ollama_base_url).rstrip("/").removesuffix("/v1")
+            upstream_url = f"{ollama_root}/api/chat"
+
+            native_payload: dict[str, Any] = {
+                "model": model,
+                "messages": _normalize_ollama_messages(payload["messages"]),
+                "stream": False,
+                "think": False,
+            }
+
+            # Preserve tool definitions for later OpenClaw testing.
+            if isinstance(payload.get("tools"), list):
+                native_payload["tools"] = payload["tools"]
+
+            options: dict[str, Any] = {}
+            for source_key, option_key in (
+                ("temperature", "temperature"),
+                ("top_p", "top_p"),
+                ("seed", "seed"),
+            ):
+                value = payload.get(source_key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    options[option_key] = value
+            if options:
+                native_payload["options"] = options
+
+            try:
+                upstream = await request.app.state.http.post(
+                    upstream_url,
+                    json=native_payload,
+                    headers={REQUEST_ID_HEADER: request_id},
+                )
+            except (httpx.TimeoutException, httpx.NetworkError):
+                logger.warning("upstream_unavailable request_id=%s backend=%s", request_id, backend)
+                return _error(502, "upstream unavailable", request_id)
+
+            if upstream.status_code >= 400:
+                logger.warning(
+                    "upstream_error request_id=%s backend=%s status=%s",
+                    request_id,
+                    backend,
+                    upstream.status_code,
+                )
+                return _error(502, "upstream error", request_id)
+
+            try:
+                native = upstream.json()
+            except ValueError:
+                return _error(502, "invalid upstream response", request_id)
+
+            native_message = native.get("message")
+            if not isinstance(native_message, dict):
+                return _error(502, "invalid upstream response", request_id)
+
+            public_message: dict[str, Any] = {
+                "role": native_message.get("role", "assistant"),
+                "content": native_message.get("content", ""),
+            }
+
+            tool_calls = native_message.get("tool_calls")
+            if isinstance(tool_calls, list) and tool_calls:
+                public_message["tool_calls"] = tool_calls
+
+            prompt_tokens = int(native.get("prompt_eval_count") or 0)
+            completion_tokens = int(native.get("eval_count") or 0)
+
+            result = {
+                "id": f"chatcmpl-{uuid.uuid4().hex}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": native.get("model", model),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": public_message,
+                        "finish_reason": "tool_calls" if tool_calls else (native.get("done_reason") or "stop"),
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                },
+            }
+
+            return JSONResponse(content=result, headers={REQUEST_ID_HEADER: request_id})
+
+        upstream_url = openai_upstream_url
+
         try:
             upstream = await request.app.state.http.post(
                 upstream_url,
@@ -259,10 +557,12 @@ def create_app(
                 upstream.status_code,
             )
             return _error(502, "upstream error", request_id)
+
         try:
             content = upstream.json()
         except ValueError:
             return _error(502, "invalid upstream response", request_id)
+
         return JSONResponse(content=content, headers={REQUEST_ID_HEADER: request_id})
 
     return app

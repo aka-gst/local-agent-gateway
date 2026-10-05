@@ -90,7 +90,12 @@ def recovery_harness() -> Iterator[RecoveryHarness]:
         {
             "GATEWAY_BEARER_TOKEN": TOKEN,
             "GATEWAY_ALLOWED_MODELS": "local-test-model",
+            "GATEWAY_ALLOWED_BACKENDS": "ollama,mlx",
             "GATEWAY_OLLAMA_BASE_URL": f"http://127.0.0.1:{upstream_port}/v1",
+            # The OpenAI-compatible SSE fault cases below run on the MLX path,
+            # which still validates the upstream SSE envelope. Ollama now uses
+            # the native ``/api/chat`` NDJSON route.
+            "GATEWAY_MLX_BASE_URL": f"http://127.0.0.1:{upstream_port}/v1",
             "GATEWAY_UPSTREAM_TIMEOUT_SECONDS": "0.1",
         },
     )
@@ -111,11 +116,12 @@ def recovery_harness() -> Iterator[RecoveryHarness]:
                 _stop(process)
 
 
-def _chat(url: str, content: str, *, stream: bool = False) -> httpx.Response:
+def _chat(url: str, content: str, *, stream: bool = False, backend: str = "ollama") -> httpx.Response:
     return httpx.post(
         f"{url}/v1/chat/completions",
         headers={"Authorization": f"Bearer {TOKEN}"},
         json={
+            "backend": backend,
             "model": "local-test-model",
             "messages": [{"role": "user", "content": content}],
             "stream": stream,
@@ -155,11 +161,13 @@ def test_fault_harness_reports_timeout_drop_invalid_stream_and_concurrency(recov
     assert timeout.status_code == 502
     assert timeout.json()["error"]["message"] == "upstream unavailable"
 
-    invalid_stream = _chat(recovery_harness.gateway_url, "fault:invalid-stream", stream=True)
+    # The SSE envelope checks apply to the OpenAI-compatible MLX path; the
+    # native Ollama route speaks NDJSON instead.
+    invalid_stream = _chat(recovery_harness.gateway_url, "fault:invalid-stream", stream=True, backend="mlx")
     assert invalid_stream.status_code == 502
     assert invalid_stream.json()["error"]["message"] == "invalid upstream stream"
 
-    dropped_stream = _chat(recovery_harness.gateway_url, "fault:drop", stream=True)
+    dropped_stream = _chat(recovery_harness.gateway_url, "fault:drop", stream=True, backend="mlx")
     assert dropped_stream.status_code == 200
     assert b'"content":"partial"' in dropped_stream.content
     assert b"upstream stream interrupted" in dropped_stream.content
