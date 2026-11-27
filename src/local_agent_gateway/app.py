@@ -418,7 +418,7 @@ def create_app(
                 pending = bytearray()
                 completed = False
                 try:
-                    async for chunk in upstream.aiter_raw():
+                    async for chunk in upstream.aiter_bytes():
                         pending.extend(chunk)
                         while b"\n\n" in pending:
                             event, _, remainder = bytes(pending).partition(b"\n\n")
