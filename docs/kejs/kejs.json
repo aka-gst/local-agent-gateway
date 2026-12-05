@@ -1,0 +1,25 @@
+{
+  "nazvanie": "Local Agent Gateway",
+  "podzagolovok": "Шлюз между приложением и локальной моделью — с тестами, которые ловят утечки и зависания",
+  "chto_delaet": [
+    "Стоит между OpenAI-совместимым клиентом и локальной моделью (Ollama или MLX-LM): пропускает только по токену и только разрешённые модели.",
+    "Отдаёт ответ целиком или потоком (SSE), пробрасывает Request ID, не выпускает секреты и ошибки upstream в ответы и логи.",
+    "Набор проверок: контракт API, браузерный e2e QA-консоли, детерминированная оценка ответов LLM; отчёт Allure и метрики публикуются из CI."
+  ],
+  "stek": [
+    "Python 3.11+",
+    "FastAPI, httpx",
+    "pytest, Playwright (Chromium)",
+    "Allure, GitHub Actions",
+    "Docker, Ollama / MLX-LM"
+  ],
+  "rol": "Архитектура, код, тестовый набор, CI",
+  "github": "https://github.com/aka-gst/local-agent-gateway",
+  "kak_poprobovat": "uv sync --extra test && uv run pytest — фейковый upstream, модель и ключи не нужны. Живой отчёт: https://aka-gst.github.io/local-agent-gateway/",
+  "versiya": "0.4.0 (в dist есть и 0.2.0)",
+  "kadry": [
+    "kadr-1-stream.png",
+    "kadr-2-eval.png"
+  ],
+  "proverka": "05.12.2026: pytest — 91 passed, 1 xfailed; 4 браузерных e2e не стартовали (в кэше Playwright нет Chromium нужной сборки). Кадры — QA-консоль /demo с фейковым Ollama, свой headless Chromium, процессы погашены по PID."
+}
